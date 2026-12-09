@@ -1,3 +1,4 @@
+
 import json
 import os
 import re
@@ -9,233 +10,934 @@ from pypdf import PdfReader
 from docx import Document
 
 
+# =========================================================
+# CONFIGURATION
+# =========================================================
+
+MODEL_NAME = "openai/gpt-oss-120b"
+
 st.set_page_config(
-    page_title="AI Resume Assistant",
-    page_icon="📄",
+    page_title="ResumeIQ | AI Resume Assistant",
+    page_icon="✦",
     layout="wide",
-)
-
-st.title("📄 AI Resume Assistant")
-st.write(
-    "Upload your resume and paste a job description to get an estimated ATS "
-    "match score, improvement suggestions, and relevant keywords."
-)
-st.caption(
-    "Note: The ATS score is an AI-generated estimate, not a score from a real "
-    "Applicant Tracking System. Different employers use different systems."
+    initial_sidebar_state="expanded"
 )
 
 
-def extract_resume_text(uploaded_file) -> str:
-    """Extract text from PDF, DOCX, or TXT files."""
-    file_name = uploaded_file.name.lower()
-    file_bytes = uploaded_file.getvalue()
+# =========================================================
+# CUSTOM UI
+# =========================================================
 
-    if file_name.endswith(".pdf"):
-        reader = PdfReader(BytesIO(file_bytes))
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@600;700;800&display=swap');
 
-    if file_name.endswith(".docx"):
-        document = Document(BytesIO(file_bytes))
-        paragraphs = [p.text for p in document.paragraphs if p.text.strip()]
-        for table in document.tables:
+html, body, [class*="css"] {
+    font-family: 'DM Sans', sans-serif;
+}
+
+.block-container {
+    max-width: 1180px;
+    padding-top: 2rem;
+}
+
+h1, h2, h3 {
+    font-family: 'Manrope', sans-serif;
+    letter-spacing: -0.03em;
+}
+
+.hero {
+    padding: 1.7rem;
+    border: 1px solid rgba(128,128,128,.2);
+    border-radius: 22px;
+    background: linear-gradient(
+        115deg,
+        rgba(99,102,241,.13),
+        rgba(20,184,166,.08)
+    );
+    margin-bottom: 1.4rem;
+}
+
+.eyebrow {
+    color: #818cf8;
+    font-size: .75rem;
+    font-weight: 800;
+    letter-spacing: .14em;
+}
+
+.hero-title {
+    font-family: Manrope, sans-serif;
+    font-size: clamp(2rem, 4vw, 3rem);
+    font-weight: 800;
+    line-height: 1.1;
+    margin: .4rem 0;
+}
+
+.muted {
+    opacity: .72;
+}
+
+.tag {
+    display: inline-block;
+    padding: .25rem .6rem;
+    margin: .15rem;
+    border-radius: 99px;
+    background: rgba(99,102,241,.13);
+    color: #a5b4fc;
+    font-size: .8rem;
+}
+
+div[data-testid="stFileUploader"] {
+    border: 1px dashed rgba(129,140,248,.6);
+    border-radius: 14px;
+}
+
+.stButton > button[kind="primary"] {
+    border-radius: 12px;
+    min-height: 3rem;
+    font-weight: 700;
+    background: linear-gradient(90deg,#6366f1,#0d9488);
+    border: 0;
+}
+</style>
+""", unsafe_allow_html=True)
+
+
+# =========================================================
+# RESUME TEXT EXTRACTION
+# =========================================================
+
+def extract_resume_text(file):
+
+    name = file.name.lower()
+    raw = file.getvalue()
+
+    if name.endswith(".pdf"):
+
+        reader = PdfReader(BytesIO(raw))
+
+        text = "\n".join(
+            page.extract_text() or ""
+            for page in reader.pages
+        )
+
+    elif name.endswith(".docx"):
+
+        doc = Document(BytesIO(raw))
+
+        parts = [
+            p.text for p in doc.paragraphs
+            if p.text.strip()
+        ]
+
+        for table in doc.tables:
             for row in table.rows:
-                paragraphs.append(" | ".join(cell.text for cell in row.cells))
-        return "\n".join(paragraphs)
+                parts.append(
+                    " | ".join(
+                        cell.text.strip()
+                        for cell in row.cells
+                    )
+                )
 
-    if file_name.endswith(".txt"):
-        return file_bytes.decode("utf-8", errors="replace")
+        text = "\n".join(parts)
 
-    raise ValueError("Unsupported file type. Please upload a PDF, DOCX, or TXT file.")
+    elif name.endswith(".txt"):
+
+        text = raw.decode("utf-8", errors="replace")
+
+    else:
+        raise ValueError(
+            "Upload a PDF, DOCX, or TXT file."
+        )
+
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = re.sub(r"[ \t]+", " ", text)
+
+    return text.strip()
 
 
-def get_json_from_response(response_text: str) -> dict:
-    """Parse JSON, including when the model wraps it in Markdown fences."""
-    cleaned = response_text.strip()
-    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s*```$", "", cleaned)
+# =========================================================
+# JSON RESPONSE PARSER
+# =========================================================
+
+def parse_json(content):
+
+    content = (content or "").strip()
+
+    content = re.sub(
+        r"^```(?:json)?\s*",
+        "",
+        content,
+        flags=re.I
+    )
+
+    content = re.sub(r"\s*```$", "", content)
+
     try:
-        return json.loads(cleaned)
+        data = json.loads(content)
+
     except json.JSONDecodeError:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end > start:
-            return json.loads(cleaned[start : end + 1])
-        raise ValueError("The AI returned an unexpected response. Please try again.")
+
+        start = content.find("{")
+        end = content.rfind("}")
+
+        if start < 0 or end <= start:
+            raise ValueError(
+                "The model returned invalid JSON. Please try again."
+            )
+
+        data = json.loads(content[start:end + 1])
+
+    if not isinstance(data, dict):
+        raise ValueError("Unexpected response format.")
+
+    return data
 
 
-def analyze_resume(resume_text: str, job_description: str, api_key: str) -> dict:
+# =========================================================
+# GROQ AI ANALYSIS
+# =========================================================
+
+def analyze(resume, job, api_key):
+
     client = Groq(api_key=api_key)
 
     system_prompt = """
-You are an experienced resume reviewer and ATS optimization assistant.
-Compare the candidate's resume with the supplied job description.
-Be accurate, practical, and honest. Never invent experience, qualifications,
-certifications, tools, metrics, or achievements for the candidate.
-The ATS score is an approximate compatibility estimate from 0 to 100,
-not a prediction of hiring success or a score from a real ATS.
+You are ResumeIQ, an expert resume-to-job-description evaluator.
 
-Return ONLY valid JSON with this exact structure:
+Your task is to compare the supplied resume with the supplied job description.
+
+ACCURACY RULES:
+
+1. Never invent candidate skills, experience, tools,
+   qualifications, dates, certifications or achievements.
+
+2. Distinguish between a skill that is missing from the
+   resume and a skill the candidate does not possess.
+
+3. A missing keyword must be relevant to the job and
+   not already represented by an equivalent term.
+
+4. Only suggest adding keywords if the candidate
+   genuinely has that skill or experience.
+
+5. Never promise interviews or hiring success.
+
+6. The ATS score is an estimated compatibility score,
+   not an actual score from an employer's ATS.
+
+7. Do not claim to visually inspect formatting from
+   extracted resume text.
+
+8. Keep every response concise, specific and actionable.
+
+SCORING:
+
+Calculate an approximate score from 0 to 100.
+
+Consider:
+
+- Skills match: 40 points
+- Experience match: 30 points
+- Keywords match: 15 points
+- Education: 10 points
+- Resume clarity: 5 points
+
+Do not penalize entry-level candidates for not having
+senior-level experience.
+
+RETURN ONLY VALID JSON:
+
 {
-  "ats_score": 0,
-  "score_explanation": "Short explanation of the estimated score.",
-  "summary": "A concise overall assessment.",
-  "strengths": ["..."],
-  "missing_keywords": [
-    {"keyword": "...", "importance": "High|Medium|Low", "reason": "..."}
-  ],
-  "improvements": [
-    {"area": "...", "issue": "...", "suggestion": "..."}
-  ],
-  "experience_bullet_rewrites": [
-    {"current_or_issue": "...", "suggested_version": "..."}
-  ],
-  "skills_to_highlight": ["..."],
-  "formatting_checks": ["..."],
-  "final_checklist": ["..."]
+ "ats_score": 0,
+
+ "score_summary": "One short sentence explaining the score.",
+
+ "match_breakdown": [
+  {
+   "category": "Skills",
+   "score": 0,
+   "max_score": 40,
+   "note": "Short reason."
+  },
+  {
+   "category": "Experience",
+   "score": 0,
+   "max_score": 30,
+   "note": "Short reason."
+  },
+  {
+   "category": "Keywords",
+   "score": 0,
+   "max_score": 15,
+   "note": "Short reason."
+  },
+  {
+   "category": "Education",
+   "score": 0,
+   "max_score": 10,
+   "note": "Short reason."
+  },
+  {
+   "category": "Clarity",
+   "score": 0,
+   "max_score": 5,
+   "note": "Short reason."
+  }
+ ],
+
+ "top_strengths": [
+  "Maximum 4 short points."
+ ],
+
+ "missing_keywords": [
+  {
+   "keyword": "Keyword",
+   "priority": "High",
+   "why_it_matters": "Short reason."
+  }
+ ],
+
+ "priority_improvements": [
+  {
+   "issue": "Specific issue.",
+   "action": "Specific improvement."
+  }
+ ],
+
+ "bullet_rewrites": [
+  {
+   "weak_or_missing_point": "Original point or issue.",
+   "suggested_bullet": "Truthful improved version."
+  }
+ ],
+
+ "skills_to_highlight": [
+  "Only skills supported by resume."
+ ],
+
+ "quick_checklist": [
+  "Maximum 5 actions."
+ ],
+
+ "limitations": [
+  "Important uncertainty, if any."
+ ]
 }
 
-Scoring guidance:
-- Assess role-relevant skills and keywords, relevant experience, education/
-  certifications where applicable, evidence of impact, and clarity.
-- Do not penalize a candidate for a requirement that is not reasonably
-  expected at their career level.
-- Missing keywords must be genuinely relevant to the job description.
-- Suggestions must be truthful. If a keyword is absent, tell the user to add
-  it only if they genuinely have that skill or experience.
-- Do not claim to verify visual layout from extracted text. Mention when
-  formatting cannot be assessed from the extracted text.
-- Keep the output specific to the supplied resume and job description.
+LIMITS:
+
+- Maximum 8 missing keywords.
+- Maximum 5 improvements.
+- Maximum 3 bullet rewrites.
+- Maximum 8 skills.
+- Maximum 5 checklist items.
+
+Use integer scores.
+
+Return JSON only.
 """
 
     user_prompt = f"""
 RESUME TEXT:
-{resume_text[:24000]}
+
+{resume[:22000]}
 
 JOB DESCRIPTION:
-{job_description[:14000]}
 
-Analyze the resume against this job description. Return only the requested JSON.
+{job[:12000]}
+
+Compare these documents accurately.
+Be specific and concise.
+Return JSON only.
 """
 
-    completion = client.chat.completions.create(
-        model="openai/gpt-oss-120b",
+    response = client.chat.completions.create(
+
+        model=MODEL_NAME,
+
         messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
+            {
+                "role": "system",
+                "content": system_prompt
+            },
+            {
+                "role": "user",
+                "content": user_prompt
+            }
         ],
-        temperature=0.2,
-        max_tokens=3500,
-        response_format={"type": "json_object"},
+
+        temperature=0.1,
+
+        max_completion_tokens=3000,
+
+        response_format={
+            "type": "json_object"
+        }
     )
-    return get_json_from_response(completion.choices[0].message.content)
+
+    return parse_json(
+        response.choices[0].message.content
+    )
 
 
-def show_list(title: str, items):
-    st.subheader(title)
-    if not items:
-        st.write("No specific items identified.")
+# =========================================================
+# DISPLAY HELPERS
+# =========================================================
+
+def items(value):
+
+    return value if isinstance(value, list) else []
+
+
+def render_simple_list(values):
+
+    if not values:
+        st.caption("No specific items identified.")
         return
-    for item in items:
-        if isinstance(item, dict):
-            st.markdown("**" + str(item.get("keyword", item.get("area", "Item"))) + "**")
-            for key, value in item.items():
-                if key not in ("keyword", "area") and value:
-                    st.write(f"- **{key.replace('_', ' ').title()}:** {value}")
-        else:
-            st.markdown(f"- {item}")
 
+    for value in values:
+
+        if isinstance(value, str):
+            st.markdown(f"- {value}")
+
+
+def render_keywords(values):
+
+    if not values:
+        st.success(
+            "No major missing keywords identified."
+        )
+        return
+
+    for value in values:
+
+        if not isinstance(value, dict):
+            st.markdown(f"- {value}")
+            continue
+
+        priority = str(
+            value.get("priority", "Medium")
+        ).capitalize()
+
+        marker = {
+            "High": "🔴",
+            "Medium": "🟠",
+            "Low": "⚪"
+        }.get(priority, "⚪")
+
+        st.markdown(
+            f"{marker} **{value.get('keyword', 'Keyword')}** · {priority}"
+        )
+
+        if value.get("why_it_matters"):
+            st.caption(value["why_it_matters"])
+
+
+def render_improvements(values):
+
+    if not values:
+        st.caption("No specific improvements returned.")
+        return
+
+    for i, value in enumerate(values, 1):
+
+        if isinstance(value, dict):
+
+            with st.container(border=True):
+
+                st.markdown(
+                    f"**{i}. {value.get('issue', 'Improvement')}**"
+                )
+
+                st.write(
+                    value.get("action", "")
+                )
+
+
+# =========================================================
+# SIDEBAR
+# =========================================================
 
 with st.sidebar:
-    st.header("Settings")
+
+    st.markdown("## ✦ ResumeIQ")
+
+    st.caption("AI-powered resume matching")
+
+    st.divider()
+
+    st.markdown("**AI Model**")
+
+    st.code(MODEL_NAME)
+
     api_key_input = st.text_input(
         "Groq API key",
         type="password",
-        help="For deployment, save this as GROQ_API_KEY in Streamlit Secrets.",
+        placeholder="gsk_..."
     )
-    st.caption("Get an API key from the Groq Console.")
 
-api_key = api_key_input or os.getenv("GROQ_API_KEY")
+    st.caption(
+        "For deployment, add GROQ_API_KEY "
+        "in Streamlit Secrets."
+    )
 
-left, right = st.columns(2)
+    st.divider()
+
+    st.caption(
+        "Supported files: PDF · DOCX · TXT"
+    )
+
+
+# =========================================================
+# MAIN INTERFACE
+# =========================================================
+
+st.markdown("""
+<div class="hero">
+
+<div class="eyebrow">
+CAREER TOOLKIT · RESUME OPTIMIZATION
+</div>
+
+<div class="hero-title">
+Make your resume<br>
+match the opportunity.
+</div>
+
+<div class="muted">
+A focused job-match estimate, relevant keywords,
+and practical improvements — without fabricated experience.
+</div>
+
+</div>
+""", unsafe_allow_html=True)
+
+
+# =========================================================
+# INPUT SECTION
+# =========================================================
+
+st.subheader("01 · Add your documents")
+
+left, right = st.columns(
+    [0.9, 1.1],
+    gap="large"
+)
+
 with left:
-    uploaded_resume = st.file_uploader(
-        "Upload your resume",
-        type=["pdf", "docx", "txt"],
-        help="PDF, DOCX, and TXT files are supported.",
+
+    uploaded = st.file_uploader(
+        "Your resume",
+        type=["pdf", "docx", "txt"]
     )
+
+    if uploaded:
+        st.success(
+            f"Ready: {uploaded.name}"
+        )
+
+
 with right:
+
     job_description = st.text_area(
-        "Paste the job description",
-        height=220,
-        placeholder="Paste the complete job description here...",
+
+        "Job description",
+
+        height=190,
+
+        placeholder=(
+            "Paste the complete job description, "
+            "including responsibilities and requirements..."
+        )
     )
 
-analyze_clicked = st.button("🔍 Analyze my resume", type="primary", use_container_width=True)
 
-if analyze_clicked:
-    if not uploaded_resume:
-        st.error("Please upload your resume first.")
+st.caption(
+    "Text-based PDFs work best. Scanned PDFs may need OCR."
+)
+
+
+go, info = st.columns([1, 2])
+
+with go:
+
+    clicked = st.button(
+        "✦ Analyze resume",
+        type="primary",
+        use_container_width=True
+    )
+
+with info:
+
+    st.caption(
+        "The score is an AI estimate, not a real ATS result."
+    )
+
+
+# =========================================================
+# RUN ANALYSIS
+# =========================================================
+
+if clicked:
+
+    api_key = (
+        api_key_input.strip()
+        or os.getenv("GROQ_API_KEY", "")
+    )
+
+    if not uploaded:
+
+        st.error(
+            "Please upload your resume."
+        )
+
     elif not job_description.strip():
-        st.error("Please paste the job description.")
+
+        st.error(
+            "Please paste the job description."
+        )
+
     elif not api_key:
-        st.error("Enter your Groq API key in the sidebar, or configure GROQ_API_KEY in Streamlit Secrets.")
+
+        st.error(
+            "Please enter your Groq API key."
+        )
+
     else:
+
         try:
-            with st.spinner("Reading your resume and analyzing the job match..."):
-                resume_text = extract_resume_text(uploaded_resume)
-                if len(resume_text.strip()) < 80:
+
+            with st.spinner(
+                "Reading and comparing your documents..."
+            ):
+
+                resume_text = extract_resume_text(
+                    uploaded
+                )
+
+                if len(resume_text) < 80:
+
                     st.error(
-                        "Very little text could be extracted. If this is a scanned "
-                        "PDF, run OCR on it or upload a text-based PDF/DOCX."
+                        "Not enough readable text found. "
+                        "This may be a scanned PDF. "
+                        "Use OCR or upload a text-based file."
                     )
+
                     st.stop()
 
-                result = analyze_resume(resume_text, job_description, api_key)
+                result = analyze(
+                    resume_text,
+                    job_description,
+                    api_key
+                )
 
-            score = max(0, min(100, int(result.get("ats_score", 0))))
-            st.divider()
-            st.header("Your resume analysis")
-
-            score_col, explanation_col = st.columns([1, 3])
-            with score_col:
-                st.metric("Estimated ATS match", f"{score}/100")
-                st.progress(score / 100)
-            with explanation_col:
-                st.subheader("What this score means")
-                st.write(result.get("score_explanation", ""))
-                st.write(result.get("summary", ""))
-
-            show_list("✅ Your strengths", result.get("strengths", []))
-            st.divider()
-            show_list("🔑 Keywords to consider adding", result.get("missing_keywords", []))
-            st.info(
-                "Only add a suggested keyword if you genuinely have that skill, "
-                "knowledge, or experience. Do not add keywords just to manipulate ATS."
+            score = max(
+                0,
+                min(
+                    100,
+                    int(result.get("ats_score", 0))
+                )
             )
-            st.divider()
-            show_list("🛠️ Improvements to make", result.get("improvements", []))
-            st.divider()
-            show_list("✍️ Suggested experience bullet improvements", result.get("experience_bullet_rewrites", []))
-            st.divider()
-            show_list("⭐ Skills to highlight", result.get("skills_to_highlight", []))
-            show_list("📐 Formatting checks", result.get("formatting_checks", []))
-            show_list("📋 Final checklist", result.get("final_checklist", []))
 
-            report_json = json.dumps(result, indent=2, ensure_ascii=False)
-            st.download_button(
-                "⬇️ Download analysis (JSON)",
-                data=report_json,
-                file_name="resume_analysis.json",
-                mime="application/json",
-            )
+            st.session_state["resumeiq_result"] = result
+
+            st.session_state["resumeiq_score"] = score
 
         except Exception as exc:
-            st.error(f"Analysis failed: {exc}")
-            st.caption(
-                "Check that your Groq API key is valid, your internet connection "
-                "is working, and the uploaded file contains selectable text."
+
+            st.error(
+                "Analysis failed. Check your API key, "
+                "model access, connection and uploaded file."
             )
 
+            st.caption(
+                f"Technical detail: {exc}"
+            )
+
+
+# =========================================================
+# RESULTS
+# =========================================================
+
+if "resumeiq_result" in st.session_state:
+
+    result = st.session_state["resumeiq_result"]
+
+    score = st.session_state["resumeiq_score"]
+
+    st.divider()
+
+    st.subheader("02 · Your match report")
+
+    score_col, summary_col = st.columns(
+        [0.7, 1.8],
+        gap="large"
+    )
+
+    with score_col:
+
+        st.metric(
+            "Estimated job match",
+            f"{score}/100"
+        )
+
+        st.progress(score / 100)
+
+        if score >= 80:
+
+            st.success("Strong alignment")
+
+        elif score >= 60:
+
+            st.info("Moderate alignment")
+
+        else:
+
+            st.warning("Needs improvement")
+
+
+    with summary_col:
+
+        st.markdown("**Assessment**")
+
+        st.write(
+            result.get(
+                "score_summary",
+                "No summary returned."
+            )
+        )
+
+        st.caption(
+            "AI-generated estimate based on the supplied documents."
+        )
+
+
+    overview, keywords, improvements, rewrites, checklist = st.tabs(
+        [
+            "Overview",
+            "Missing keywords",
+            "Improvements",
+            "Bullet rewrites",
+            "Checklist"
+        ]
+    )
+
+
+    # -----------------------------------------------------
+    # OVERVIEW
+    # -----------------------------------------------------
+
+    with overview:
+
+        st.markdown("#### Match breakdown")
+
+        for row in items(
+            result.get("match_breakdown")
+        ):
+
+            if not isinstance(row, dict):
+                continue
+
+            category = row.get(
+                "category",
+                "Category"
+            )
+
+            value = max(
+                0,
+                int(row.get("score", 0) or 0)
+            )
+
+            maximum = max(
+                1,
+                int(row.get("max_score", 1) or 1)
+            )
+
+            st.markdown(
+                f"**{category}** · {value}/{maximum}"
+            )
+
+            st.progress(
+                min(1.0, value / maximum)
+            )
+
+            if row.get("note"):
+                st.caption(row["note"])
+
+
+        st.markdown("#### Your strengths")
+
+        render_simple_list(
+            items(result.get("top_strengths"))
+        )
+
+
+        st.markdown("#### Skills to highlight")
+
+        skills = items(
+            result.get("skills_to_highlight")
+        )
+
+        if skills:
+
+            st.markdown(
+                " ".join(
+                    f'<span class="tag">{str(skill)}</span>'
+                    for skill in skills
+                ),
+                unsafe_allow_html=True
+            )
+
+        else:
+
+            st.caption(
+                "No supported skills identified."
+            )
+
+
+    # -----------------------------------------------------
+    # MISSING KEYWORDS
+    # -----------------------------------------------------
+
+    with keywords:
+
+        st.markdown(
+            "#### Relevant keywords not clearly shown"
+        )
+
+        render_keywords(
+            items(result.get("missing_keywords"))
+        )
+
+        st.warning(
+            "Only add keywords that accurately reflect "
+            "your real skills or experience."
+        )
+
+
+    # -----------------------------------------------------
+    # IMPROVEMENTS
+    # -----------------------------------------------------
+
+    with improvements:
+
+        st.markdown(
+            "#### Highest-value changes"
+        )
+
+        render_improvements(
+            items(result.get("priority_improvements"))
+        )
+
+
+    # -----------------------------------------------------
+    # BULLET REWRITES
+    # -----------------------------------------------------
+
+    with rewrites:
+
+        st.markdown(
+            "#### Stronger experience bullet points"
+        )
+
+        rewrite_list = items(
+            result.get("bullet_rewrites")
+        )
+
+        if not rewrite_list:
+
+            st.caption(
+                "No rewrites suggested."
+            )
+
+        for i, row in enumerate(
+            rewrite_list,
+            1
+        ):
+
+            if isinstance(row, dict):
+
+                with st.container(border=True):
+
+                    st.markdown(
+                        f"**Suggestion {i}**"
+                    )
+
+                    if row.get("weak_or_missing_point"):
+
+                        st.caption(
+                            "Current issue / context"
+                        )
+
+                        st.write(
+                            row["weak_or_missing_point"]
+                        )
+
+                    st.caption(
+                        "Suggested version"
+                    )
+
+                    st.write(
+                        row.get("suggested_bullet", "")
+                    )
+
+
+    # -----------------------------------------------------
+    # CHECKLIST
+    # -----------------------------------------------------
+
+    with checklist:
+
+        st.markdown(
+            "#### Before you submit"
+        )
+
+        render_simple_list(
+            items(result.get("quick_checklist"))
+        )
+
+        limitations = items(
+            result.get("limitations")
+        )
+
+        if limitations:
+
+            st.markdown("#### Limitations")
+
+            render_simple_list(
+                limitations
+            )
+
+
+    # -----------------------------------------------------
+    # DOWNLOAD REPORT
+    # -----------------------------------------------------
+
+    st.divider()
+
+    st.download_button(
+
+        "⬇ Download analysis (JSON)",
+
+        data=json.dumps(
+            result,
+            indent=2,
+            ensure_ascii=False
+        ),
+
+        file_name="resumeiq_analysis.json",
+
+        mime="application/json"
+    )
+
+
+# =========================================================
+# FOOTER
+# =========================================================
+
 st.divider()
-st.caption("Privacy tip: Avoid uploading resumes containing information you do not want to share with an AI service.")
+
+st.caption(
+    f"ResumeIQ · Powered by Groq · {MODEL_NAME}"
+)
